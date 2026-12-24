@@ -32,6 +32,8 @@
 #      login screen LightDM, SDDM, GDM, greetd/tuigreet or none
 #    * Dotfile presets: CachyOS, EndeavourOS, Garuda, LARBS, JaKooLit, gh0stzk,
 #      Chris Titus
+#    * System services: time sync, logs, cron, SSD trim, SSH, CPU microcode and
+#      btrfs snapshots (snapper); an "update-system" command
 #    * GPU drivers (Intel, AMD, NVIDIA nouveau/proprietary, VM guest tools)
 #    * Applications (Firefox, VLC, ...), gaming (32-bit multilib, Steam, Wine)
 #    * Packages built from source with xbps-src (void-packages)
@@ -71,7 +73,7 @@
 #  Keep backups.
 # =============================================================================
 
-SCRIPT_VERSION="1.7"
+SCRIPT_VERSION="1.8"
 BACKTITLE="Void Linux installer ${SCRIPT_VERSION}"
 LOG=/tmp/void-install.log
 WARN_FILE=/tmp/void-install.warnings
@@ -128,6 +130,9 @@ GPU=auto                # auto | none | list of: intel amd nouveau nvidia nvidia
 APPS=""                 # list chosen in the Applications menu
 GAMING=""               # list of: multilib steam wine lutris gamemode winetricks
 PERIPH=""               # peripheral support: see periph_table
+SERVICES_DEFAULT="ntp log trim microcode"
+SERVICES=$SERVICES_DEFAULT   # system services: see services_table
+WIFI_KEEP=""            # 1 = copy the live system's Wi-Fi networks (asked, never in a preset)
 XSRC_PKGS=""            # packages to build from source with xbps-src
 XSRC_SETUP=0            # 1 = set up ~/void-packages even when nothing is built
 
@@ -140,6 +145,7 @@ BOOT_PART="" BOOT_NUM="" BOOT_FS=""
 ROOT_PART="" ROOT_NUM=""
 ALL_PARTS=()
 INSTALL_STARTED=0
+START_SECONDS=0
 
 # =============================================================================
 #  Small helpers
@@ -198,6 +204,34 @@ root_device() {
 # /dev/sda + 2 -> /dev/sda2 ; /dev/nvme0n1 + 2 -> /dev/nvme0n1p2
 part_name() {
 	if [[ $1 =~ [0-9]$ ]]; then echo "${1}p${2}"; else echo "${1}${2}"; fi
+}
+
+svc_on()           { has "$SERVICES" "$1"; }
+snapshots_on()     { svc_on snapshots && [[ $FS == btrfs ]]; }
+cron_on()          { svc_on cron || svc_on trim || snapshots_on; }
+
+cpu_vendor() {
+	case $(awk -F': ' '/^vendor_id/ { print $2; exit }' /proc/cpuinfo 2>/dev/null) in
+		GenuineIntel) echo intel ;;
+		AuthenticAMD) echo amd ;;
+		*) echo other ;;
+	esac
+}
+# Intel's microcode is in the nonfree repository; AMD's is part of linux-firmware-amd.
+intel_ucode_on()   { svc_on microcode && [[ $(cpu_vendor) == intel && $(vm_type) == none ]]; }
+
+# Run a download/install command up to three times: a mirror hiccup should not
+# stop an installation half way.
+retry() { # retry <command...>
+	local i
+	for i in 1 2 3; do
+		"$@" && return 0
+		if ((i < 3)); then
+			echo "Attempt $i of 3 failed; trying again in 5 seconds ..."
+			sleep 5
+		fi
+	done
+	return 1
 }
 
 # has "<space separated list>" <word>
@@ -336,7 +370,7 @@ detect_firmware() {
 }
 
 preflight() {
-	[[ $EUID -eq 0 ]] || die "Run this installer as root."
+	[[ $EUID -eq 0 ]] || die "Run this installer as root, e.g.: sudo bash ${BASH_SOURCE[0]##*/}"
 	[[ $(uname -m) == x86_64 ]] || die "This installer supports x86_64 only."
 	command -v xbps-install >/dev/null 2>&1 ||
 		die "xbps-install not found. Boot an official Void Linux live ISO and run the installer from there."
@@ -392,6 +426,8 @@ wifi_setup() {
 	local -a nets=()
 	local s
 	while IFS= read -r s; do
+		# iw prints unusual bytes as \xNN, hidden networks as \x00...
+		printf -v s '%b' "${s//\\x00/}"
 		[[ -n $s ]] && nets+=("$s" "")
 	done < <(iw dev "$ifc" scan 2>/dev/null | sed -n 's/^[[:space:]]*SSID: //p' | sort -u)
 	nets+=("<other>" "enter the name manually")
@@ -407,14 +443,17 @@ wifi_setup() {
 	mkdir -p /etc/wpa_supplicant
 	[[ -s $conf ]] || printf 'ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n' >"$conf"
 	if [[ -n $psk ]]; then
-		if ! block=$(wpa_passphrase "$ssid" "$psk" 2>&1); then
+		# The passphrase goes in on stdin: a command line is visible to every process.
+		if ! block=$(wpa_passphrase "$ssid" 2>&1 <<<"$psk"); then
 			msg "wpa_passphrase failed:\n$block" "Wi-Fi"
 			return 0
 		fi
-		printf '%s\n' "$block" | grep -v '^[[:space:]]*#psk=' >>"$conf"
+		printf '%s\n' "$block" | sed -n '/^network={/,/^}/p' | grep -v '^[[:space:]]*#psk=' >>"$conf"
 	else
-		printf 'network={\n\tssid="%s"\n\tkey_mgmt=NONE\n}\n' "$ssid" >>"$conf"
+		# hexadecimal, so a quote in the name cannot break the file
+		printf 'network={\n\tssid=%s\n\tkey_mgmt=NONE\n}\n' "$(printf '%s' "$ssid" | od -An -v -tx1 | tr -d ' \n')" >>"$conf"
 	fi
+	chmod 600 "$conf"
 
 	if [[ -e /var/service/wpa_supplicant ]]; then
 		sv restart wpa_supplicant >/dev/null 2>&1 || true
@@ -434,7 +473,7 @@ ensure_network() {
 	while ! net_ok; do
 		local c
 		c=$(ui --title " No network " --cancel-label "Quit" --menu \
-			"The Void package repositories cannot be reached.\nThe installer downloads everything, so it needs internet access." 15 72 4 \
+			"The Void package repositories cannot be reached.\nThe installer downloads everything, so it needs internet access.\n\nThis computer's clock says $(date '+%Y-%m-%d %H:%M'). If that is wrong, secure downloads fail too: set it in the shell with  date -s 'YYYY-MM-DD HH:MM'" 18 72 4 \
 			retry "Try again" \
 			wifi "Connect to a Wi-Fi network" \
 			shell "Open a shell to fix it manually ('exit' returns here)" \
@@ -709,6 +748,11 @@ menu_fs() {
 		ext4 "Classic journaling filesystem" \
 		btrfs "Subvolumes (@, @home, @snapshots, ...), zstd compression") || return 1
 	FS=$c
+	if [[ $FS == btrfs ]] && ! svc_on snapshots &&
+		yesno "Take automatic snapshots with snapper (hourly, and before and after every update-system)?\n\nA bad update can then be undone. You can change this later in the Services item." "Snapshots"; then
+		SERVICES+="${SERVICES:+ }snapshots"
+	fi
+	return 0
 }
 
 menu_grub_boot() {
@@ -1010,8 +1054,29 @@ check_mirror() {
 	return 1
 }
 
+# Time the download of the repository index from every listed mirror and print
+# the fastest one (nothing if none answered). Progress goes to the terminal.
+fastest_mirror() { # fastest_mirror <url>...
+	local u best="" best_ms=0 t0 ms i=0 sub=current/x86_64-repodata limit=8
+	if [[ $LIBC == musl ]]; then sub=current/musl/x86_64-musl-repodata; fi
+	for u in "$@"; do
+		i=$((i + 1))
+		dialog --backtitle "$BACKTITLE" --title " Mirror " --infobox "Testing mirror $i of $# ...\n$u${best:+\n\nFastest so far: $best ($best_ms ms)}" 8 74 >/dev/tty 2>&1 || true
+		t0=$(date +%s%N)
+		if timeout "$limit" xbps-fetch -o /tmp/void-mirror-test "$u/$sub" >/dev/null 2>&1; then
+			ms=$((($(date +%s%N) - t0) / 1000000))
+			if [[ -z $best ]] || ((ms < best_ms)); then
+				best=$u best_ms=$ms
+				limit=$((ms / 1000 + 1))   # a slower one need not finish
+			fi
+		fi
+		rm -f /tmp/void-mirror-test
+	done
+	printf '%s' "$best"
+}
+
 menu_mirror() {
-	local -a items=("https://repo-default.voidlinux.org" "Default (redirects to a tier-1 mirror)")
+	local -a items=("https://repo-default.voidlinux.org" "Default (redirects to a tier-1 mirror)") urls=()
 	local region url location tier c
 	if [[ -r /usr/share/xmirror/mirrors.lst ]]; then
 		while IFS=$'\t' read -r region url location tier; do
@@ -1028,8 +1093,22 @@ menu_mirror() {
 			"https://mirrors.summithq.com/voidlinux" "Chicago, USA (tier 1)"
 		)
 	fi
-	items+=(custom "Enter a mirror URL")
+	items+=(fastest "Test them all and use the fastest (up to a few minutes)" custom "Enter a mirror URL")
 	c=$(ui --title " Mirror " --default-item "$MIRROR" --menu "Package mirror:" 0 0 0 "${items[@]}") || return 1
+	if [[ $c == fastest ]]; then
+		local i
+		for ((i = 0; i < ${#items[@]}; i += 2)); do
+			if [[ ${items[i]} == http* ]]; then urls+=("${items[i]}"); fi
+		done
+		c=$(fastest_mirror "${urls[@]}")
+		if [[ -z $c ]]; then
+			msg "No mirror answered. The mirror was not changed." "Mirror"
+			return 1
+		fi
+		MIRROR=$c
+		msg "Fastest mirror:\n\n$c" "Mirror" 9 72
+		return 0
+	fi
 	if [[ $c == custom ]]; then
 		c=$(ui --title " Mirror " --inputbox "Mirror base URL (the part before /current):" 9 72 "$MIRROR") || return 1
 		c=${c%/}
@@ -1217,7 +1296,8 @@ menu_user() {
 
 # ---- LARBS-style bootstrap settings ---------------------------------------------
 menu_bootstrap() {
-	local c v re_url='^(https?|git)://[^[:space:]]+$|^git@[^[:space:]]+$'
+	# no quotes or shell characters: the URL ends up in a command line for the user's shell
+	local c v re_url=$'^((https?|git)://|git@)[^][:space:]\x27"`$;|&<>()\\\\]+$'
 	while true; do
 		c=$(ui --title " Bootstrap (LARBS-style) " --cancel-label "Done" --menu \
 			"After the base install: install a list of programs, copy a dotfiles repository into the primary user's home, set a login shell. Everything here is optional." \
@@ -1293,7 +1373,7 @@ menu_network() {
 	local c
 	c=$(ui --title " Network " --default-item "$NET" --menu "Network management on the new system:" 12 76 3 \
 		nm "NetworkManager (recommended; Wi-Fi via nmtui or applet)" \
-		dhcpcd "dhcpcd (+ wpa_supplicant if Wi-Fi was set up here)" \
+		dhcpcd "dhcpcd (+ wpa_supplicant for Wi-Fi)" \
 		none "Configure networking yourself later") || return 1
 	NET=$c
 }
@@ -1393,13 +1473,14 @@ dm_packages() {
 			;;
 		*) if has_kind x11 || has_kind de; then echo xinit; fi ;;
 	esac
+	return 0
 }
 
 desktop_packages() {
 	local d
 	desktop_on || return 0
 	printf '%s\n' xorg-minimal xorg-fonts xorg-input-drivers mesa-dri dbus elogind polkit \
-		pipewire alsa-pipewire xdg-user-dirs xdg-utils noto-fonts-ttf dejavu-fonts-ttf
+		pipewire alsa-pipewire xdg-user-dirs xdg-utils noto-fonts-ttf noto-fonts-emoji dejavu-fonts-ttf
 	for d in $DESKTOP; do
 		desktop_field "$d" 4 | tr ' ' '\n'
 	done
@@ -1413,6 +1494,7 @@ desktop_extra_packages() {
 	for d in $DESKTOP; do
 		desktop_field "$d" 5 | tr ' ' '\n'
 	done
+	if [[ $(vm_type) == none ]]; then echo sof-firmware; fi   # sound on most laptops since 2019
 	if has_kind x11; then tr ' ' '\n' <<<"$WM_X11_TOOLS"; fi
 	if has_kind wl; then tr ' ' '\n' <<<"$WM_WL_TOOLS"; fi
 	if [[ $NET == nm ]]; then
@@ -1565,14 +1647,22 @@ menu_dotfiles() {
 
 # checklist helper: checklist "title" "text" "<current list>" tag desc tag desc ...
 checklist() {
-	local title=$1 text=$2 cur=$3 out
+	local title=$1 text=$2 cur=$3 out h n lines
 	shift 3
 	local -a items=()
 	while (($# >= 2)); do
 		if has "$cur" "$1"; then items+=("$1" "$2" on); else items+=("$1" "$2" off); fi
 		shift 2
 	done
-	out=$(ui --title " $title " --separate-output --checklist "$text" 0 0 0 "${items[@]}") || return 1
+	# dialog's automatic height hides the last entries behind a scroll mark
+	# although there is room, so ask for as many rows as fit.
+	lines=$(stty size </dev/tty 2>/dev/null | cut -d' ' -f1) || lines=""
+	[[ $lines =~ ^[1-9][0-9]*$ ]] || lines=24
+	n=$((${#items[@]} / 3))
+	h=$((lines - 13))
+	if ((h > n)); then h=$n; fi
+	if ((h < 3)); then h=3; fi
+	out=$(ui --title " $title " --separate-output --checklist "$text" 0 0 "$h" "${items[@]}") || return 1
 	printf '%s\n' "$out" | paste -sd ' ' -
 }
 
@@ -1614,7 +1704,7 @@ menu_apps() {
 		obs "OBS Studio" \
 		keepassxc "KeePassXC password manager" \
 		telegram-desktop "Telegram" \
-		discord "Discord (nonfree repository)" \
+		discord "Discord (from Flathub; Void no longer packages it)" \
 		flatpak "Flatpak + Flathub remote" \
 		git "Git" \
 		htop "htop" \
@@ -1672,15 +1762,123 @@ menu_extras() {
 	EXTRA_PKGS=$c
 }
 
+# ---- system services -----------------------------------------------------------
+# id|menu text|packages|runit services
+services_table() {
+	cat <<'EOF'
+ntp|Set the clock from the internet (chrony)|chrony|chronyd
+log|System logs in /var/log/socklog (socklog)|socklog-void|socklog-unix nanoklogd
+trim|Weekly SSD trim|cronie|cronie
+microcode|CPU microcode (Intel: nonfree repository)||
+cron|Scheduled jobs (cronie)|cronie|cronie
+ssh|SSH server, reachable from the network|openssh|sshd
+snapshots|btrfs snapshots: hourly and around updates|snapper cronie|cronie
+EOF
+}
+services_field() { # services_field <2|3|4>: that column of every chosen service, one word per line
+	local id f=$1
+	for id in $SERVICES; do
+		if [[ $id == snapshots && $FS != btrfs ]]; then continue; fi
+		services_table | awk -F'|' -v i="$id" -v f="$f" '$1 == i { print $f }' | tr ' ' '\n'
+	done
+}
+service_packages() { services_field 3; }
+service_names() { services_field 4; }
+
+menu_services() {
+	local id label sel
+	local -a items=()
+	while IFS='|' read -r id label _; do
+		if [[ $id == snapshots && $FS != btrfs ]]; then label="btrfs snapshots (needs btrfs)"; fi
+		items+=("$id" "$label")
+	done < <(services_table)
+	sel=$(checklist "Services" "Void starts very little by itself. These are set up and started at boot; space toggles." "$SERVICES" "${items[@]}") || return 1
+	if has "$sel" snapshots && [[ $FS != btrfs ]]; then
+		msg "Snapshots need btrfs. Choose btrfs in the Filesystem item first; snapshots were left out." "Services" 9 68
+		sel=$(without "$sel" snapshots)
+	fi
+	SERVICES=$sel
+	return 0
+}
+
+# ---- Wi-Fi of the live system ------------------------------------------------------
+wifi_conf_present() {
+	grep -qs '^[[:space:]]*network=' /etc/wpa_supplicant/wpa_supplicant.conf ||
+		grep -qsE '^type=(wifi|802-11-wireless)' /etc/NetworkManager/system-connections/*
+}
+
 # =============================================================================
 #  Validation and confirmation
 # =============================================================================
+missing_settings() { # what must still be set before the installation can start
+	[[ -n $DISK && -b $DISK ]] || echo "target disk"
+	[[ -n $ROOT_PASS ]] || echo "root password"
+	((${#USERS[@]} > 0)) || echo "at least one user account"
+	if encrypted && [[ -z $LUKS_PASS ]]; then echo "encryption passphrase (or choose 'none')"; fi
+}
+lbl_install() {
+	local m
+	m=$(missing_settings | sed "s/ (or.*//; s/at least one //; s/target //" | paste -sd ',' - | sed 's/,/, /g')
+	if [[ -n $m ]]; then printf 'still needed: \\Z1%s\\Zn' "$m"; else printf '\\Zb>>> Start the installation\\Zn'; fi
+}
+
+repo_urls() { # every repository the chosen settings use
+	local r base
+	base=$(repo_url)
+	echo "$base"
+	while read -r r; do
+		case $r in
+			void-repo-nonfree) echo "$base/nonfree" ;;
+			void-repo-multilib) echo "$base/multilib" ;;
+			void-repo-multilib-nonfree) echo "$base/multilib/nonfree" ;;
+			void-repo-debug) echo "$base/debug" ;;
+		esac
+	done < <(needed_repos | awk 'NF && !seen[$0]++')
+}
+
+# Look up every package before the disk is touched: a renamed or removed
+# package should not surface half way through an installation.
+check_packages() {
+	local u names p id
+	local -a repos=() req=() opt=() mreq=() mopt=()
+	dialog --backtitle "$BACKTITLE" --title " Packages " --infobox "Checking that every package exists in the repository ..." 3 62 >/dev/tty 2>&1 || true
+	while read -r u; do repos+=("--repository=$u"); done < <(repo_urls)
+	names=$(XBPS_ARCH="$(xbps_arch)" xbps-query -i -M -R "${repos[@]}" -s '' 2>/dev/null | sed -nE 's/^\[.\] ([^ ]+)-[^- ]+ .*$/\1/p')
+	if (($(wc -l <<<"$names") < 1000)); then
+		printf 'Package check skipped: the repository index could not be read.\n' >>"$LOG"
+		return 0
+	fi
+	mapfile -t req < <({ echo base-system; if encrypted; then echo cryptsetup; fi; target_packages; } | awk 'NF && !seen[$0]++')
+	mapfile -t opt < <({
+		desktop_extra_packages
+		gpu_packages
+		app_packages
+		gaming_packages
+		if periph_dkms; then kernel_headers; fi
+		periph_packages
+		for id in $DOTS; do dots_field "$id" 5 | tr ' ' '\n'; done
+		tr ' ' '\n' <<<"$EXTRA_PKGS"
+	} | awk 'NF && !seen[$0]++')
+	pkg_known() {
+		grep -qxF -- "$1" <<<"$names" ||
+			XBPS_ARCH="$(xbps_arch)" xbps-query -i -M -R "${repos[@]}" "$1" >/dev/null 2>&1   # a virtual package
+	}
+	for p in "${req[@]}"; do pkg_known "$p" || mreq+=("$p"); done
+	for p in "${opt[@]}"; do pkg_known "$p" || mopt+=("$p"); done
+	printf 'Package check: %s required, %s optional; missing: %s\n' "${#req[@]}" "${#opt[@]}" "${mreq[*]} ${mopt[*]}" >>"$LOG"
+	if ((${#mreq[@]})); then
+		msg "These packages are needed for your choices but are not in the repository right now:\n\n  ${mreq[*]}\n\nVoid may have renamed or removed them. Change the setting that needs them, or try another mirror. Nothing was written to the disk." "Missing packages" 14 74
+		return 1
+	fi
+	if ((${#mopt[@]})); then
+		yesno "These optional packages are not in the repository and will be skipped:\n\n  ${mopt[*]}\n\nContinue without them?" "Missing packages" 0 13 74 || return 1
+	fi
+	return 0
+}
+
 validate() {
 	local -a missing=()
-	[[ -n $DISK && -b $DISK ]] || missing+=("target disk")
-	[[ -n $ROOT_PASS ]] || missing+=("root password")
-	((${#USERS[@]} > 0)) || missing+=("at least one user account")
-	if encrypted && [[ -z $LUKS_PASS ]]; then missing+=("encryption passphrase (or choose 'none')"); fi
+	mapfile -t missing < <(missing_settings)
 	if ((${#missing[@]})); then
 		msg "Please set first:\n$(printf '  - %s\\n' "${missing[@]}")" "Incomplete" 12 70
 		return 1
@@ -1697,8 +1895,8 @@ validate() {
 		msg "The proprietary NVIDIA driver and nouveau cannot be installed together. Pick one." "GPU drivers"
 		return 1
 	fi
-	if [[ $LIBC == musl ]] && { [[ -n $nv ]] || [[ -n $GAMING ]] || has "$APPS" discord; }; then
-		msg "With musl, the proprietary NVIDIA driver, Discord and the gaming options are not available (they need glibc)." "musl"
+	if [[ $LIBC == musl ]] && { [[ -n $nv ]] || [[ -n $GAMING ]] ; }; then
+		msg "With musl, the proprietary NVIDIA driver and the gaming options are not available (they need glibc)." "musl"
 		return 1
 	fi
 	if [[ $nv == nvidia470 || $nv == nvidia390 ]] && { has "$KERNELS" linux-mainline || has "$KERNELS" "linux$(kernel_ver linux-mainline)"; }; then
@@ -1738,6 +1936,10 @@ validate() {
 	fi
 
 	check_mirror || return 1
+	check_packages || return 1
+	if [[ $NET == nm || $NET == dhcpcd ]] && [[ -z $WIFI_KEEP ]] && wifi_conf_present; then
+		if yesno "Take the Wi-Fi network of this live system along, so the new system connects by itself?\n\nIts key is stored there readable by root only, as any saved network." "Wi-Fi"; then WIFI_KEEP=1; else WIFI_KEEP=0; fi
+	fi
 
 	compute_layout
 	local bytes need
@@ -1778,6 +1980,7 @@ Bootstrap   $(lbl_bootstrap)$([[ -n $DOTS ]] && printf '; dotfiles: %s' "$DOTS")
 Desktop     $(lbl_desktop)
 Login       $(lbl_dm); network: $(lbl_net)
 GPU         $(lbl_gpu)
+Services    $(lbl_list "$SERVICES")
 Software    $(lbl_list "$(trim "$APPS $EXTRA_PKGS")"); gaming: $(lbl_list "$GAMING")
 Peripherals $(lbl_periph)
 xbps-src    $(lbl_xsrc)
@@ -1850,6 +2053,10 @@ release_disk() {
 			crypt)
 				echo "Closing $dev"
 				cryptsetup close "$dev" 2>/dev/null || dmsetup remove "$dev" 2>/dev/null || true
+				;;
+			raid* | md)
+				echo "Stopping $dev"
+				mdadm --stop "$dev" 2>/dev/null || true
 				;;
 			lvm)
 				echo "Removing $dev"
@@ -2052,7 +2259,10 @@ step_bootstrap() {
 	echo "Repository:    $(repo_url)"
 	echo "Architecture:  $(xbps_arch)"
 	echo "Packages:      ${pkgs[*]}"
-	XBPS_ARCH="$(xbps_arch)" stdbuf -oL xbps-install -S -y -r "$TARGET" -R "$(repo_url)" "${pkgs[@]}"
+	export XBPS_ARCH
+	XBPS_ARCH=$(xbps_arch)
+	retry stdbuf -oL xbps-install -S -y -r "$TARGET" -R "$(repo_url)" "${pkgs[@]}"
+	unset XBPS_ARCH
 	rm -f "$TARGET/etc/resolv.conf"
 	cp -L /etc/resolv.conf "$TARGET/etc/resolv.conf" || true
 }
@@ -2120,6 +2330,7 @@ setup_crypt_target() {
 		# GRUB already asked for the passphrase; a key file inside the (encrypted)
 		# initramfs unlocks root a second time without asking again.
 		echo "Adding a key file for the initramfs ..."
+		if [[ -s $TARGET$kf ]]; then cryptsetup luksRemoveKey --batch-mode "$ROOT_PART" "$TARGET$kf" 2>/dev/null || true; rm -f "$TARGET$kf"; fi   # step repeated
 		(umask 077 && head -c 64 /dev/urandom >"$TARGET$kf")
 		local -a kopts=(--batch-mode --pbkdf-force-iterations 1000)
 		if [[ $ENC == luks2 ]]; then kopts+=(--pbkdf pbkdf2); fi
@@ -2205,12 +2416,9 @@ step_configure() {
 	if ! grep -qw "$HOST_NAME" "$TARGET/etc/hosts" 2>/dev/null; then
 		printf '127.0.1.1\t%s\n' "$HOST_NAME" >>"$TARGET/etc/hosts"
 	fi
-	cat >>"$TARGET/etc/rc.conf" <<EOF
-
-# Set by void-install.sh
-KEYMAP="$KEYMAP"
-HARDWARECLOCK="UTC"
-EOF
+	if ! grep -q '^# Set by void-install.sh' "$TARGET/etc/rc.conf"; then
+		printf '\n# Set by void-install.sh\nKEYMAP="%s"\nHARDWARECLOCK="UTC"\n' "$KEYMAP" >>"$TARGET/etc/rc.conf"
+	fi
 	printf 'KEYMAP=%s\n' "$KEYMAP" >"$TARGET/etc/vconsole.conf"   # read by dracut
 	ln -sfn "/usr/share/zoneinfo/$TIMEZONE" "$TARGET/etc/localtime"
 
@@ -2259,6 +2467,7 @@ target_packages() {
 		echo dbus
 	fi
 	if [[ $SWAP == zram ]]; then echo zramen; fi
+	service_packages
 	desktop_packages
 }
 
@@ -2318,7 +2527,9 @@ write_x_keyboard() {
 		warn "Could not map keymap '$KEYMAP' to an X11 layout; the graphical login uses a US layout."
 		return 0
 	fi
-	if [[ ! -d $TARGET/usr/share/X11/xkb/symbols ]] || [[ ! -e $TARGET/usr/share/X11/xkb/symbols/$layout ]]; then
+	# Test inside the new system: /usr/share/X11/xkb is an absolute link there
+	# (to /usr/share/xkeyboard-config-2), which from out here leads nowhere.
+	if ! in_target test -e "/usr/share/X11/xkb/symbols/$layout"; then
 		warn "X11 has no keyboard layout '$layout' (from keymap '$KEYMAP'); the graphical login uses a US layout. Set it in /etc/X11/xorg.conf.d/00-keyboard.conf."
 		return 0
 	fi
@@ -2381,8 +2592,9 @@ gpu_packages() {
 
 app_packages() {
 	local -a a=()
-	read -ra a <<<"$APPS"
+	read -ra a <<<"$(without "$APPS" discord)"
 	if ((${#a[@]})); then printf '%s\n' "${a[@]}"; fi
+	if has "$APPS" discord && ! has "$APPS" flatpak; then echo flatpak; fi
 }
 
 gaming_packages() {
@@ -2674,7 +2886,7 @@ periph_finish() {
 needed_repos() {
 	local nv p
 	nv=$(nvidia_driver)
-	if [[ -n $nv ]] || has "$GAMING" steam || has "$APPS" discord; then echo void-repo-nonfree; fi
+	if [[ -n $nv ]] || has "$GAMING" steam || intel_ucode_on; then echo void-repo-nonfree; fi
 	if multilib_on; then
 		echo void-repo-multilib
 		if [[ -n $nv ]]; then echo void-repo-multilib-nonfree; fi
@@ -2731,6 +2943,7 @@ install_software() {
 	install_available "desktop and window manager tools" "${list[@]}"
 	mapfile -t list < <(gpu_packages)
 	install_available "GPU drivers" "${list[@]}"
+	if intel_ucode_on; then install_available "CPU microcode" intel-ucode; fi
 	mapfile -t list < <(app_packages)
 	install_available "applications" "${list[@]}"
 	mapfile -t list < <(gaming_packages)
@@ -2746,14 +2959,179 @@ install_software() {
 	done
 	install_available "extra packages" "${extras[@]}"
 
-	if has "$APPS" flatpak; then
-		in_target flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo ||
+	if has "$APPS" flatpak || has "$APPS" discord; then
+		if ! in_target flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo; then
 			warn "Could not add the Flathub remote; run: flatpak remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo"
+		elif has "$APPS" discord; then
+			in_target flatpak install -y --noninteractive flathub com.discordapp.Discord ||
+				warn "Could not install Discord; after booting run: flatpak install flathub com.discordapp.Discord"
+		fi
 	fi
 }
 
-wifi_conf_present() {
-	grep -qs '^[[:space:]]*network=' /etc/wpa_supplicant/wpa_supplicant.conf
+# Carry the live system's Wi-Fi networks over (only if the user agreed).
+wpa_networks() { # wpa_networks <wpa_supplicant.conf>: "<ssid as hex> <psk or ->" per simple network
+	local line ssid="" psk="" on=0
+	while IFS= read -r line; do
+		line=$(trim "$line")
+		case $line in
+			network=*) on=1 ssid="" psk="" ;;
+			ssid=\"*\") line=${line#ssid=\"}; ssid=$(printf '%s' "${line%\"}" | od -An -v -tx1 | tr -d ' \n') ;;
+			ssid=*) ssid=${line#ssid=} ;;
+			psk=*) psk=${line#psk=} ;;
+			'}')
+				if ((on)) && [[ $ssid =~ ^([0-9a-fA-F]{2})+$ ]]; then printf '%s %s\n' "$ssid" "${psk:--}"; fi
+				on=0
+				;;
+		esac
+	done <"$1"
+}
+
+keep_wifi() {
+	[[ $WIFI_KEEP == 1 ]] || return 0
+	local wpa=/etc/wpa_supplicant/wpa_supplicant.conf d="$TARGET/etc/NetworkManager/system-connections" f hex psk i bytes n=0
+	case $NET in
+		nm)
+			mkdir -p "$d"
+			for f in /etc/NetworkManager/system-connections/*; do
+				if [[ -f $f ]] && grep -qE '^type=(wifi|802-11-wireless)' "$f"; then
+					# not tied to the live system's interface name
+					(umask 077 && grep -vE '^interface-name=' "$f" >"$d/${f##*/}")
+					n=$((n + 1))
+				fi
+			done
+			if [[ -r $wpa ]]; then
+				while read -r hex psk; do
+					n=$((n + 1))
+					bytes=""
+					for ((i = 0; i < ${#hex}; i += 2)); do bytes+="$((16#${hex:i:2}));"; done
+					(
+						umask 077
+						{
+							printf '[connection]\nid=wifi-%s\ntype=wifi\n\n[wifi]\nmode=infrastructure\nssid=%s\n' "$n" "$bytes"
+							if [[ $psk != - ]]; then
+								psk=${psk#\"}
+								psk=${psk%\"}
+								printf '\n[wifi-security]\nkey-mgmt=wpa-psk\npsk=%s\n' "${psk//\\/\\\\}"
+							fi
+							printf '\n[ipv4]\nmethod=auto\n\n[ipv6]\nmethod=auto\n'
+						} >"$d/void-install-$n.nmconnection"
+					)
+				done < <(wpa_networks "$wpa")
+			fi
+			;;
+		dhcpcd)
+			if [[ -r $wpa ]]; then
+				mkdir -p "$TARGET/etc/wpa_supplicant"
+				(umask 077 && cat "$wpa" >"$TARGET$wpa")
+				chmod 600 "$TARGET$wpa"
+				n=1
+			fi
+			;;
+	esac
+	echo "Wi-Fi networks taken along: $n"
+}
+
+# Set up what the chosen services need besides their package.
+configure_services() {
+	local u
+	if svc_on trim; then
+		mkdir -p "$TARGET/etc/cron.weekly"
+		printf '#!/bin/sh\n# void-install.sh: tell SSDs once a week which blocks are free\nexec fstrim -a\n' >"$TARGET/etc/cron.weekly/fstrim"
+		chmod 755 "$TARGET/etc/cron.weekly/fstrim"
+	fi
+	if svc_on log && grep -q '^socklog:' "$TARGET/etc/group"; then
+		for u in "${USERS[@]}"; do
+			if [[ ${U_SUDO[$u]} != none ]]; then in_target usermod -a -G socklog "$u"; fi   # may read the logs
+		done
+	fi
+}
+
+# /usr/local/bin/update-system: one command that updates everything, with a
+# snapshot before and after when snapper is set up.
+write_update_tool() { # write_update_tool <root dir>
+	mkdir -p "$1/usr/local/bin"
+	cat >"$1/usr/local/bin/update-system" <<'EOF'
+#!/bin/sh
+# update-system [-y]                        (written by void-install.sh)
+# Updates all packages. With snapper (btrfs) it takes a snapshot before and
+# after, and prints how to undo the update. -y: do not ask.
+case ${1:-} in
+	"" | -y) ;;
+	*) sed -n '2,4s/^# *//p' "$0"; exit 2 ;;
+esac
+[ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"
+yes=${1:-}
+
+xbps-install -S || exit 1
+if [ -z "$(xbps-install -un)" ]; then
+	echo "Everything is up to date."
+	exit 0
+fi
+
+pre=""
+if [ -e /etc/snapper/configs/root ]; then
+	pre=$(snapper --no-dbus -c root create -t pre -c number -p -d update-system) || pre=""
+	[ -n "$pre" ] || echo "Warning: no snapshot could be taken." >&2
+fi
+kernels='^ii linux[0-9]'
+before=$(xbps-query -l | grep -E "$kernels")
+rc=0
+# xbps first: a newer repository may need a newer xbps
+xbps-install $yes -u xbps && xbps-install $yes -u || rc=$?
+if [ -n "$pre" ]; then
+	post=$(snapper --no-dbus -c root create -t post --pre-number "$pre" -c number -p -d update-system) || post=""
+	[ -z "$post" ] || echo "Snapshots $pre and $post. To undo: sudo snapper --no-dbus -c root undochange $pre..$post"
+fi
+[ "$rc" -eq 0 ] || exit "$rc"
+
+orphans=$(xbps-query -O)
+if [ -n "$orphans" ] && [ -z "$yes" ]; then
+	echo
+	echo "Packages nothing needs any more:"
+	xbps-remove -o
+fi
+old=$(vkpurge list 2>/dev/null)
+if [ -n "$old" ]; then
+	echo
+	echo "Old kernels still installed:" $old
+	echo "Once the new kernel has booted well, remove them with: sudo vkpurge rm all"
+fi
+if [ "$(xbps-query -l | grep -E "$kernels")" != "$before" ]; then
+	echo
+	echo "A new kernel was installed: reboot to use it."
+fi
+exit 0
+EOF
+	chmod 755 "$1/usr/local/bin/update-system"
+}
+
+# snapper: "create-config" makes its own /.snapshots inside @. Use the
+# @snapshots subvolume (mounted there by fstab) instead, so the snapshots
+# survive when @ is replaced. The hourly job comes with the package (cron).
+setup_snapper() {
+	local cfg="$TARGET/etc/snapper/configs/root"
+	snapshots_on || return 0
+	if [[ -e $cfg ]]; then return 0; fi   # step repeated
+	if [[ ! -x $TARGET/usr/bin/snapper ]]; then
+		warn "snapper is not installed; no snapshots are taken."
+		return 0
+	fi
+	echo "Setting up snapper for / ..."
+	umount "$TARGET/.snapshots"
+	rmdir "$TARGET/.snapshots"
+	in_target snapper --no-dbus -c root create-config /
+	btrfs subvolume delete "$TARGET/.snapshots"
+	mkdir "$TARGET/.snapshots"
+	mount -o "$BTRFS_OPTS,subvol=@snapshots" "$(root_device)" "$TARGET/.snapshots"
+	chmod 750 "$TARGET/.snapshots"
+	sed -i -E \
+		-e 's/^NUMBER_LIMIT=.*/NUMBER_LIMIT="20"/' \
+		-e 's/^NUMBER_LIMIT_IMPORTANT=.*/NUMBER_LIMIT_IMPORTANT="5"/' \
+		-e 's/^TIMELINE_LIMIT_HOURLY=.*/TIMELINE_LIMIT_HOURLY="5"/' \
+		-e 's/^TIMELINE_LIMIT_DAILY=.*/TIMELINE_LIMIT_DAILY="7"/' \
+		-e 's/^TIMELINE_LIMIT_(WEEKLY|MONTHLY|QUARTERLY|YEARLY)=.*/TIMELINE_LIMIT_\1="0"/' "$cfg"
+	echo "snapper: hourly snapshots (5 hourly, 7 daily kept), and around every update-system."
 }
 
 enable_services() {
@@ -2763,12 +3141,7 @@ enable_services() {
 		nm) svcs+=(dbus NetworkManager) ;;
 		dhcpcd)
 			svcs+=(dhcpcd)
-			if wifi_conf_present; then
-				mkdir -p "$TARGET/etc/wpa_supplicant"
-				cp /etc/wpa_supplicant/wpa_supplicant.conf "$TARGET/etc/wpa_supplicant/wpa_supplicant.conf"
-				chmod 600 "$TARGET/etc/wpa_supplicant/wpa_supplicant.conf"
-				svcs+=(wpa_supplicant)
-			fi
+			if [[ $WIFI_KEEP == 1 ]] || compgen -G '/sys/class/net/*/wireless' >/dev/null; then svcs+=(wpa_supplicant); fi
 			;;
 	esac
 	if desktop_on; then
@@ -2777,6 +3150,7 @@ enable_services() {
 		if [[ -n $s ]]; then svcs+=("$s"); fi
 	fi
 	if [[ $SWAP == zram ]]; then svcs+=(zramen); fi
+	while read -r s; do svcs+=("$s"); done < <(service_names)
 	while read -r s; do svcs+=("$s"); done < <(periph_services)
 	if has "$(gpu_list)" vm; then
 		case $(vm_type) in
@@ -2910,7 +3284,7 @@ EOF
 de_start_cmd() { # desktop environment id -> command that starts it from startx
 	case $1 in
 		xfce) echo startxfce4 ;;
-		kde) echo startplasma-x11 ;;
+		kde) echo startplasma-wayland ;;   # Plasma 6.8 and later have no X11 session
 		gnome) echo gnome-session ;;
 		mate) echo mate-session ;;
 		cinnamon) echo cinnamon-session ;;
@@ -2928,7 +3302,7 @@ session_defaults() {
 	dm=$(desktop_dm)
 	for d in $DESKTOP; do
 		if [[ -z $first ]]; then first=$d; fi
-		if [[ -z $firstx && $(desktop_kind "$d") != wl ]]; then firstx=$d; fi
+		if [[ -z $firstx && $d != kde && $(desktop_kind "$d") != wl ]]; then firstx=$d; fi
 	done
 	if [[ -n $firstx ]]; then
 		if [[ $(desktop_kind "$firstx") == x11 ]]; then
@@ -2953,6 +3327,49 @@ session_defaults() {
 	if [[ -z $dm ]] && has_kind wl; then
 		echo "No login screen: start a Wayland window manager from the console with e.g. 'void-session sway'."
 	fi
+	if [[ -z $dm ]] && has "$DESKTOP" kde; then
+		echo "No login screen: start KDE Plasma from the console with 'dbus-run-session startplasma-wayland'."
+	fi
+}
+
+# LightDM preselects the alphabetically first session for a new user. That can
+# be one that does not start: Xfce ships an experimental xfce-wayland session
+# whose compositor is not installed. Preselect the first chosen desktop.
+session_name_of() { # desktop id -> login session name (its .desktop file without the suffix)
+	local d=$1 cmd f n
+	f=$(session_file "$d")
+	if [[ -e $TARGET$f ]]; then
+		n=${f##*/}
+		echo "${n%.desktop}"
+		return 0
+	fi
+	[[ $(desktop_kind "$d") == de ]] || return 0
+	cmd=$(de_start_cmd "$d")
+	for f in "$TARGET"/usr/share/xsessions/*.desktop "$TARGET"/usr/share/wayland-sessions/*.desktop; do
+		[[ -e $f ]] || continue
+		n=${f##*/}
+		n=${n%.desktop}
+		if [[ $f == */wayland-sessions/* && $d != kde ]]; then continue; fi
+		if grep -qE "^Exec=(.*[ /])?${cmd}( |$)" "$f"; then
+			echo "$n"
+			return 0
+		fi
+	done
+	return 0
+}
+
+lightdm_default_session() {
+	local d n=""
+	[[ $(desktop_dm) == lightdm ]] || return 0
+	for d in $DESKTOP; do
+		n=$(session_name_of "$d")
+		if [[ -n $n ]]; then break; fi
+	done
+	[[ -n $n ]] || return 0
+	mkdir -p "$TARGET/etc/lightdm/lightdm.conf.d"
+	printf '# Written by void-install.sh: the session preselected for new users\n[Seat:*]\nuser-session=%s\n' "$n" \
+		>"$TARGET/etc/lightdm/lightdm.conf.d/50-void-install-session.conf"
+	echo "LightDM: preselected session $n"
 }
 
 # bspwm and river start with an empty screen without a config: give each user
@@ -3026,6 +3443,7 @@ finish_desktop() {
 	ensure_sessions
 	wm_default_configs
 	session_defaults
+	lightdm_default_session
 	if [[ $(desktop_dm) == greetd ]]; then write_greetd_config; fi
 }
 
@@ -3147,17 +3565,19 @@ bs_presets() {
 step_packages() {
 	local -a pkgs=()
 	echo "Updating xbps inside the new system ..."
-	in_target stdbuf -oL xbps-install -Syu xbps
+	retry in_target stdbuf -oL xbps-install -Syu xbps
 	mapfile -t pkgs < <(target_packages | awk 'NF && !seen[$0]++')
 	if ((${#pkgs[@]})); then
 		echo "Installing: ${pkgs[*]}"
-		in_target stdbuf -oL xbps-install -y "${pkgs[@]}"
+		retry in_target stdbuf -oL xbps-install -y "${pkgs[@]}"
 	fi
 	configure_desktop
 	install_software
 	finish_desktop
 	periph_finish
+	configure_services
 	enable_services
+	keep_wifi
 }
 
 # ---- xbps-src -----------------------------------------------------------------
@@ -3340,6 +3760,7 @@ cmdline_extra() {
 	local c="" nv
 	if encrypted; then
 		c="rd.luks.uuid=$(get_uuid "$ROOT_PART")"
+		if svc_on trim; then c+=" rd.luks.allow-discards"; fi   # let the weekly trim reach the SSD
 		if [[ $KEYMAP != us ]]; then c+=" rd.vconsole.keymap=$KEYMAP"; fi
 	fi
 	nv=$(nvidia_driver)
@@ -3359,7 +3780,7 @@ boot_cmdline() {
 install_grub() {
 	local cfg="$TARGET/etc/default/grub" extra t
 	extra=$(cmdline_extra)
-	if [[ -n $extra ]]; then
+	if [[ -n $extra ]] && ! grep '^GRUB_CMDLINE_LINUX_DEFAULT=' "$cfg" | grep -qF -- "$extra"; then
 		sed -i -E "s|^(GRUB_CMDLINE_LINUX_DEFAULT=\"[^\"]*)\"|\1 ${extra}\"|" "$cfg"
 	fi
 	if grub_unlocks; then
@@ -4259,7 +4680,10 @@ step_finalize() {
 		limine) in_target /usr/local/bin/update-limine ;;
 		*) in_target /usr/local/bin/update-boot-menu ;;
 	esac
+	setup_snapper
+	write_update_tool "$TARGET"
 	verify_install
+	if snapshots_on; then in_target snapper --no-dbus -c root create -c number -d "after void-install.sh" || true; fi
 	echo "Boot order (first = default):"
 	in_target /usr/local/bin/void-kernel-order | awk '{ printf "    %d. %s%s\n", NR, $1, (NR == 1 ? "  <- default" : ($2 == "lts" ? "  (LTS)" : "")) }' || true
 	cp "$LOG" "$TARGET/var/log/void-install.log" 2>/dev/null || true
@@ -4294,7 +4718,7 @@ cleanup_target() {
 # Must be called as a plain command (never inside if/while/&&/||), or bash
 # disables "set -e" inside the step.
 run_step() { # run_step "title" function
-	local title=$1 fn=$2 rows=24 cols=80 size
+	local title=$1 fn=$2 rows=24 cols=80 size t0=$SECONDS st
 	size=$(stty size </dev/tty 2>/dev/null) || size=""
 	if [[ $size =~ ^([0-9]+)\ ([0-9]+)$ ]]; then
 		rows=${BASH_REMATCH[1]}
@@ -4313,7 +4737,13 @@ run_step() { # run_step "title" function
 			dialog --backtitle "$BACKTITLE" --title " $title " --progressbox $((rows - 4)) $((cols - 4)) >/dev/tty 2>&1
 			cat >/dev/null
 		}
-	return "${PIPESTATUS[0]}"
+	st=${PIPESTATUS[0]}
+	printf '(%s; exit status %s)\n' "$(duration $((SECONDS - t0)))" "$st" >>"$LOG"
+	return "$st"
+}
+
+duration() { # seconds -> "3 min 20 s"
+	if (($1 >= 60)); then printf '%d min %d s' $(($1 / 60)) $(($1 % 60)); else printf '%d s' "$1"; fi
 }
 
 log_settings() {
@@ -4324,6 +4754,7 @@ log_settings() {
 		echo "hostname=$HOST_NAME keymap=$KEYMAP locale=$LOCALE timezone=$TIMEZONE user=$USER_NAME"
 		echo "net=$NET desktop=$DESKTOP dm=$(desktop_dm) dotfiles=$DOTS extras=$EXTRA_PKGS"
 		echo "gpu=$GPU (effective: $(gpu_list)) apps=$APPS gaming=$GAMING peripherals=$PERIPH xsrc=$XSRC_PKGS xsrc_setup=$XSRC_SETUP"
+		echo "services=$SERVICES keep_wifi=${WIFI_KEEP:-0}"
 		local u
 		for u in "${USERS[@]}"; do echo "user=$u sudo=${U_SUDO[$u]}"; done
 		echo "bootstrap: progs=$BS_PROGS dotfiles=$BS_DOTFILES branch=$BS_BRANCH shell=$BS_SHELL power=$BS_POWER"
@@ -4331,8 +4762,11 @@ log_settings() {
 	} | mask_secrets >>"$LOG"
 }
 
-install_failed() {
-	local title=$1 tailf c
+# 0 = back to the menu, 2 = run the step again
+install_failed() { # install_failed "title" <can the step be repeated: 0/1>
+	local title=$1 again=${2:-0} tailf c
+	local -a items=()
+	if ((again)); then items+=(retry "Try this step again (e.g. after a network problem)"); fi
 	tailf=$(mktemp)
 	tail -n 80 "$LOG" >"$tailf"
 	dialog --backtitle "$BACKTITLE" --title " Failed: $title " --exit-label "Continue" \
@@ -4340,7 +4774,7 @@ install_failed() {
 	rm -f "$tailf"
 	while true; do
 		c=$(ui --title " Installation failed " --cancel-label "Exit" --menu \
-			"The installation stopped during:\n  $title\n\nFull log: $LOG" 15 74 3 \
+			"The installation stopped during:\n  $title\n\nFull log: $LOG" 16 74 4 "${items[@]}" \
 			shell "Open a shell to investigate ('exit' comes back)" \
 			menu "Unmount, back to the main menu (settings are kept)" \
 			exit "Unmount everything and exit") || c="exit"
@@ -4350,6 +4784,7 @@ install_failed() {
 				echo "The new system is mounted at $TARGET. Log: $LOG. Type 'exit' when done."
 				run_shell bash -i
 				;;
+			retry) return 2 ;;
 			menu)
 				cleanup_target
 				return 0
@@ -4366,13 +4801,14 @@ install_failed() {
 }
 
 install_done() {
-	local c warnings=""
+	local c warnings="" took
+	took=$(duration $((SECONDS - START_SECONDS)))
 	if [[ -s $WARN_FILE ]]; then
 		warnings="\n\n\Z3Warnings:\Zn\n$(sed 's/$/\\n/' "$WARN_FILE" | tr -d '\n')"
 	fi
 	while true; do
 		c=$(ui --title " Installation complete " --cancel-label "Exit" --menu \
-			"Void Linux is installed on $DISK.\nRemove the installation medium before booting the new system.${warnings}" 0 0 4 \
+			"Void Linux is installed on $DISK (in $took).\nUpdate it later with: \Zbsudo update-system\Zn\nRemove the installation medium before booting the new system.${warnings}" 0 0 4 \
 			reboot "Unmount and reboot" \
 			poweroff "Unmount and power off" \
 			chroot "Open a shell inside the new system" \
@@ -4399,7 +4835,7 @@ install_done() {
 
 do_install() {
 	local -a titles=() funcs=()
-	local i n rc
+	local i n rc again
 
 	titles+=("Preparing the live system") funcs+=(step_prepare_live)
 	titles+=("Partitioning $DISK") funcs+=(step_partition)
@@ -4416,16 +4852,23 @@ do_install() {
 	: >"$WARN_FILE"
 	log_settings
 	INSTALL_STARTED=1
+	START_SECONDS=$SECONDS
 	n=${#funcs[@]}
-	for ((i = 0; i < n; i++)); do
+	i=0
+	while ((i < n)); do
 		# Do NOT call run_step inside "if"/"||": bash would then silently disable
 		# "set -e" inside the step and a failing command would go unnoticed.
 		run_step "[$((i + 1))/$n] ${titles[i]}" "${funcs[i]}"
 		rc=$?
 		if ((rc != 0)); then
-			install_failed "${titles[i]}"
+			# From the base system on, the disk is set up and a step can simply run again.
+			again=0
+			case ${funcs[i]} in step_prepare_live | step_partition | step_encrypt | step_filesystems) ;; *) again=1 ;; esac
+			install_failed "${titles[i]}" "$again"
+			if (($? == 2)); then continue; fi
 			return 1
 		fi
+		i=$((i + 1))
 	done
 	install_done
 }
@@ -4443,7 +4886,7 @@ do_install() {
 # Its ID is <name>@<first 16 hex digits of the SHA-256 of its settings>; loading
 # "<file, link or name>@<ID digits>" refuses a preset whose settings differ.
 PRESET_KEYS=(FS ENC GRUB_BOOT BOOTLOADER SWAP SWAP_SIZE KERNELS LIBC MIRROR HOST_NAME KEYMAP
-	LOCALE TIMEZONE NET DESKTOP DM DOTS GPU APPS GAMING PERIPH EXTRA_PKGS XSRC_PKGS XSRC_SETUP
+	LOCALE TIMEZONE NET DESKTOP DM DOTS GPU APPS GAMING PERIPH SERVICES EXTRA_PKGS XSRC_PKGS XSRC_SETUP
 	BS_PROGS BS_DOTFILES BS_BRANCH BS_SHELL BS_POWER)
 PRESET_REPO=${VOID_INSTALL_PRESETS:-https://raw.githubusercontent.com/aranmi-git/void-install/main/presets}
 PRESET_MAX_BYTES=65536
@@ -4530,6 +4973,10 @@ preset_check() { # preset_check <key> <value>
 		PERIPH)
 			# shellcheck disable=SC2046  # ids are single words
 			all_of "$v" $(periph_ids) && ! { has "$v" openlinkhub && has "$v" ckb-next; }
+			;;
+		SERVICES)
+			# shellcheck disable=SC2046  # ids are single words
+			all_of "$v" $(services_table | cut -d'|' -f1)
 			;;
 		EXTRA_PKGS | XSRC_PKGS) pkg_words_ok "$v" ;;
 		XSRC_SETUP | BS_POWER) one_of "$v" 0 1 ;;
@@ -4697,7 +5144,7 @@ preset_apply() {
 	FS=ext4 ENC=luks2 BOOTLOADER=grub GRUB_BOOT=encrypted SWAP=zram SWAP_SIZE=4
 	KERNELS="linux linux-lts" LIBC=glibc MIRROR=$DEFAULT_MIRROR HOST_NAME=void KEYMAP=us
 	LOCALE=en_US.UTF-8 TIMEZONE=UTC NET=nm DESKTOP=none DM=auto DOTS="" GPU=auto APPS=""
-	GAMING="" PERIPH="" EXTRA_PKGS="" XSRC_PKGS="" XSRC_SETUP=0 BS_PROGS="" BS_DOTFILES="" BS_BRANCH=""
+	GAMING="" PERIPH="" SERVICES=$SERVICES_DEFAULT EXTRA_PKGS="" XSRC_PKGS="" XSRC_SETUP=0 BS_PROGS="" BS_DOTFILES="" BS_BRANCH=""
 	BS_SHELL=bash BS_POWER=0
 	for k in "${PRESET_KEYS[@]}"; do
 		if [[ -n ${PRESET_NEW[$k]+x} ]]; then printf -v "$k" '%s' "${PRESET_NEW[$k]}"; fi
@@ -4737,6 +5184,7 @@ preset_summary() { # preset_summary <id> <verified: 0/1/2> -> dialog text
 	printf 'Apps     %s\n' "$(lbl_list "$APPS")"
 	printf 'Gaming   %s\n' "$(lbl_list "$GAMING")"
 	printf 'Devices  %s\n' "$(lbl_periph)"
+	printf 'Services %s\n' "$(lbl_list "$SERVICES")"
 	printf 'Packages %s; xbps-src: %s\n' "${EXTRA_PKGS:-(none)}" "$(lbl_xsrc)"
 	if [[ -n $BS_PROGS ]]; then ext+="  programs list: $BS_PROGS\\n"; fi
 	if has "$PERIPH" openlogi; then ext+="  OpenLogi (Logitech): github.com/AprilNEA/OpenLogi, pinned release\\n"; fi
@@ -4877,7 +5325,7 @@ menu_preset() {
 #  Main menu
 # =============================================================================
 MENU_ORDER=(Preset Disk Filesystem Encryption Bootloader Swap Kernel C-library Mirror Hostname
-	Keyboard Locale Timezone Root-password Users Network Desktop Login Dotfiles GPU Apps Gaming Peripherals Packages xbps-src Bootstrap Install)
+	Keyboard Locale Timezone Root-password Users Network Services Desktop Login Dotfiles GPU Apps Gaming Peripherals Packages xbps-src Bootstrap Install)
 
 next_item() {
 	local i
@@ -4913,6 +5361,7 @@ main_menu() {
 			Root-password "$(lbl_set "$ROOT_PASS")" \
 			Users "$(lbl_user)" \
 			Network "$(lbl_net)" \
+			Services "$(lbl_list "$SERVICES")" \
 			Desktop "$(lbl_desktop)" \
 			Login "$(lbl_dm)" \
 			Dotfiles "$(lbl_dots)" \
@@ -4923,7 +5372,7 @@ main_menu() {
 			Packages "${EXTRA_PKGS:-(none)}" \
 			xbps-src "$(lbl_xsrc)" \
 			Bootstrap "$(lbl_bootstrap)" \
-			Install "\Zb>>> Start the installation\Zn")
+			Install "$(lbl_install)")
 		ok=$?
 		if ((ok != 0)); then
 			if yesno "Exit the installer? Nothing has been written to disk." "Exit" 1; then
@@ -4950,6 +5399,7 @@ main_menu() {
 			Root-password) menu_rootpass || ok=1 ;;
 			Users) menu_user || ok=1 ;;
 			Network) menu_network || ok=1 ;;
+			Services) menu_services || ok=1 ;;
 			Desktop) menu_desktop || ok=1 ;;
 			Login) menu_dm || ok=1 ;;
 			Dotfiles) menu_dotfiles || ok=1 ;;

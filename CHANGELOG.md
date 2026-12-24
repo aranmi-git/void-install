@@ -3,6 +3,62 @@
 All notable changes to `void-install.sh`. Versions 1.0 to 1.5 were developed
 before this repository existed; their history is summarised at the end.
 
+## 1.8 (2026-12-24)
+
+### Added
+- **Services menu**: time sync (chrony), system log (socklog), weekly SSD
+  trim, Intel microcode (all on by default), cron, SSH server, and btrfs
+  snapshots with snapper. Until now the installed system had no time sync and
+  no log at all, and the `@snapshots` subvolume was created but never used.
+  Preset key: `SERVICES`. Presets without it get the defaults; their IDs do
+  not change.
+- **`update-system`**: updates xbps, then everything else; with snapper, takes
+  a snapshot before and after and prints how to undo the update. Points out
+  orphans, old kernels and a needed reboot.
+- **Package check before the disk is touched.** Every package is looked up in
+  the repository first. A missing required package stops the install; missing
+  optional ones are listed and can be skipped.
+- **"Try this step again"** when a step fails after the disk is set up.
+  Downloads of the base system and packages are tried three times by
+  themselves.
+- **Fastest mirror**: the Mirror menu can time all mirrors and take the best.
+- The Wi-Fi network of the live system can be taken along (asked first; the
+  key is stored readable by root only).
+- The Install item shows what is still missing; the log shows how long each
+  step took; the "no network" screen shows the clock, because a wrong date
+  makes secure downloads fail.
+- Emoji font with every desktop, and the firmware many laptops since 2019
+  need for sound (`sof-firmware`).
+
+### Fixed
+- **Keyboard layout in graphical sessions fell back to US** whatever keymap
+  was chosen: Void moved the layout files behind an absolute link that the
+  installer could not follow.
+- **KDE without a login screen did not start**: Plasma 6.8 has no X11 session
+  any more. It now starts with `dbus-run-session startplasma-wayland`.
+- **Discord**: Void no longer packages it; it is now installed from Flathub.
+  It also works with musl now.
+- **LightDM preselected the wrong session** (for Xfce, an experimental Wayland
+  one that does not start). The first chosen desktop is preselected.
+- The Wi-Fi passphrase was briefly visible in the process list; it is now
+  passed on stdin. Open networks with quotes in the name work.
+- Disks that belong to an active RAID are released before partitioning.
+- Steps can be repeated without doubling settings or LUKS keys.
+- A dotfiles address with quotes or shell characters is refused.
+- Long tick lists no longer hide their last entries when there is room.
+
+### Changed
+- With encryption and SSD trim on, the kernel gets `rd.luks.allow-discards`:
+  the drive learns which blocks are unused. Untick trim to avoid this.
+- With dhcpcd, wpa_supplicant is enabled when a Wi-Fi card is present.
+
+### Tested
+- Two complete installs from Void's live repository, booted in QEMU: BIOS +
+  GRUB + ext4 (console), and UEFI + Limine + btrfs + snapshots + Xfce with a
+  German keyboard. Every package name was checked against the repository.
+- Not tested in a real install: encryption, the other boot loaders, Wi-Fi,
+  Discord from Flathub, real hardware.
+
 ## 1.7 (2026-11-16)
 
 ### Added

@@ -7,7 +7,7 @@ One script, one disk, a full system: encryption, your choice of boot loader,
 desktops or window managers, and popular dotfiles.
 
 [![License: GPL v2](https://img.shields.io/badge/license-GPL--2.0--only-blue.svg)](LICENSE)
-![Version](https://img.shields.io/badge/version-1.7-brightgreen.svg)
+![Version](https://img.shields.io/badge/version-1.8-brightgreen.svg)
 ![Shell](https://img.shields.io/badge/shell-bash-4EAA25.svg?logo=gnubash&logoColor=white)
 ![Platform](https://img.shields.io/badge/platform-Void%20Linux%20x86__64-478061.svg)
 
@@ -39,7 +39,8 @@ Or start from a preset and answer only the disk, passwords and users:
 bash void-install.sh --preset xfce-desktop
 ```
 
-The full guide is in the [manual (PDF)](docs/void-install-manual.pdf).
+The full guide is in the [manual (PDF)](docs/void-install-manual.pdf); it
+still describes version 1.7.
 
 ## What it can do
 
@@ -58,6 +59,7 @@ The full guide is in the [manual (PDF)](docs/void-install-manual.pdf).
 | **Dotfiles** | 20 presets: CachyOS, EndeavourOS, Garuda, LARBS, gh0stzk, Chris Titus |
 | **Graphics** | Intel, AMD, NVIDIA (several driver series), virtual machines; auto-detected |
 | **Software** | common applications, Steam / Wine / Lutris with 32-bit libraries, Flatpak |
+| **Services** | time sync, system log, weekly SSD trim, CPU microcode, cron, SSH, btrfs snapshots |
 | **Users** | several users, each with a sudo level |
 | **Peripherals** | Logitech, Corsair, Razer, RGB, fans, controllers, wheels, tablets, Bluetooth, key remappers; background services set up for runit |
 | **Presets** | save all settings to a file; reinstall with only disk, passwords and users; fingerprint-checked IDs |
@@ -94,6 +96,19 @@ update to the script.
 After installing, change the order in `/etc/default/kernel-order` and refresh
 the boot menu (`sudo update-grub`, `sudo update-limine` or
 `sudo update-boot-menu`).
+
+### Services and snapshots
+
+Void starts very little by itself. The **Services** item sets up time sync
+(chrony), a system log (`/var/log/socklog`), a weekly SSD trim and Intel CPU
+microcode by default; cron, an SSH server and btrfs snapshots are one tick
+away. Snapshots use snapper: hourly, and before and after each
+`update-system`. With encryption, the trim option lets the disk see which
+blocks are unused (not what is in the others); untick it if that matters.
+
+<div align="center">
+<img src="docs/screenshots/services.png" alt="The Services menu" width="600">
+</div>
 
 ### Peripherals
 
@@ -170,6 +185,18 @@ Secure Boot must be off: none of the boot loaders is signed.
 
 ## After installing
 
+Update everything with one command:
+
+```sh
+sudo update-system
+```
+
+It updates xbps first, then the packages, and tells you about orphaned
+packages, old kernels and needed reboots. With snapshots on, it takes one
+before and after and prints the command that undoes the update. A separate
+`/boot` (most boot loaders except GRUB and UKI) is not part of a snapshot, so
+keep the previous kernel until the new one has booted.
+
 Run the same script on the installed system to add users, programs or
 dotfiles later:
 
@@ -181,16 +208,16 @@ Other options: `--preset`, `--help`, `--version`.
 
 ## Project status
 
-Version 1.7. See the [changelog](CHANGELOG.md) for what changed and exactly
+Version 1.8. See the [changelog](CHANGELOG.md) for what changed and exactly
 what was tested.
 
-Tested so far: the base install, configuration, users, passwords and the
-package step on a real Void system; Limine booting in an emulator on BIOS and
-UEFI; most window managers launched on a test machine. **A complete install
-on real hardware, start to finish, has not been verified yet**, and the newer
-boot loaders (systemd-boot, rEFInd, UKI, EFISTUB, SYSLINUX) have only been
-checked in simulation. Try it in a virtual machine first, and please report
-what you find.
+Tested with 1.8: complete installs from Void's live repository, booted in an
+emulator: a console system (BIOS, GRUB, ext4) and an Xfce desktop (UEFI,
+Limine, btrfs, snapshots, German keyboard). Encryption, the other boot
+loaders and real hardware were **not** tested that way: the boot menus of
+systemd-boot, rEFInd, UKI, EFISTUB and SYSLINUX have only been checked in
+simulation. Try it in a virtual machine first, and please report what you
+find.
 
 ## Contributing
 
